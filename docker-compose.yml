@@ -1,0 +1,15 @@
+services:
+  coverage-api:
+    build: .
+    image: viewing-coverage-api:1.0.0
+    container_name: viewing-coverage-api
+    ports:
+      - "8000:8000"
+    environment:
+      VIEW_DB_PATH: /data/viewing.db
+    volumes:
+      - coverage-data:/data
+    restart: unless-stopped
+
+volumes:
+  coverage-data:

@@ -1,0 +1,10 @@
+# 依赖目录（本地引导安装，容器内不需要）
+.pylibs/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+*.db
+*.sqlite3
+.DS_Store
