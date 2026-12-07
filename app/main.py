@@ -21,7 +21,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from . import services
-from .db import db_tx, get_session, init_db
+from .db import db_read, db_tx, get_session, init_db
 from .models import ViewingRaw
 from .schemas import (
     CoverageOut,
@@ -66,13 +66,15 @@ def put_cut_table(payload: CutTableIn, session: Session = Depends(get_session)) 
     """整份登记/替换剪辑表。
 
     校验失败或任何数据库错误都会回滚，旧表继续有效（失败沿用原表）。
+    响应在写事务内构造，保证返回的修订号与剪辑段来自同一个已提交版本。
     """
     try:
         with db_tx(session):
             table = services.replace_cut_table(
                 session, payload.version_id, payload.segments, _now_iso()
             )
-            session.refresh(table)
+            # flush 后行已在当前事务内可见；显式加载段，避免提交后另开事务惰性读
+            table.segments  # noqa: B018  触发同事务内加载
             result = CutTableOut(
                 version_id=table.version_id,
                 table_revision=table.table_revision,
@@ -98,23 +100,25 @@ def put_cut_table(payload: CutTableIn, session: Session = Depends(get_session)) 
     responses={404: {"model": Message}},
 )
 def get_cut_table(version_id: str, session: Session = Depends(get_session)) -> CutTableOut:
-    table = services.get_cut_table(session, version_id)
-    if table is None:
-        raise HTTPException(status_code=404, detail=f"版号 {version_id} 没有已提交的剪辑表")
-    return CutTableOut(
-        version_id=table.version_id,
-        table_revision=table.table_revision,
-        created_at=table.created_at,
-        segments=[
-            {
-                "edit_start": s.edit_start,
-                "edit_end": s.edit_end,
-                "source_no": s.source_no,
-                "source_start": s.source_start,
-            }
-            for s in table.segments
-        ],
-    )
+    # 整次读取包在单个快照事务内：修订号与剪辑段必然来自同一份已提交表
+    with db_read(session):
+        table = services.get_cut_table(session, version_id)
+        if table is None:
+            raise HTTPException(status_code=404, detail=f"版号 {version_id} 没有已提交的剪辑表")
+        return CutTableOut(
+            version_id=table.version_id,
+            table_revision=table.table_revision,
+            created_at=table.created_at,
+            segments=[
+                {
+                    "edit_start": s.edit_start,
+                    "edit_end": s.edit_end,
+                    "source_no": s.source_no,
+                    "source_start": s.source_start,
+                }
+                for s in table.segments
+            ],
+        )
 
 
 @app.post("/viewings", response_model=ViewingAck, status_code=status.HTTP_201_CREATED)
@@ -139,13 +143,15 @@ def post_viewing(payload: ViewingIn, session: Session = Depends(get_session)) ->
         session.flush()
         record_id = record.id
 
-    # 提交后另开只读计算，保证返回的归位结果与其他查询看到的是同一已提交状态
-    table = services.get_cut_table(session, payload.version_id)
-    mapped = (
-        services.map_to_sources(table.segments, payload.watch_start, payload.watch_end)
-        if table is not None
-        else []
-    )
+    # 提交后另开一个只读快照事务计算归位，保证返回结果与其他查询看到的是
+    # 同一个已提交状态；写事务已结束，不会把连接以旧快照留在连接池里
+    with db_read(session):
+        table = services.get_cut_table(session, payload.version_id)
+        mapped = (
+            services.map_to_sources(table.segments, payload.watch_start, payload.watch_end)
+            if table is not None
+            else []
+        )
     return ViewingAck(
         id=record_id,
         viewer_id=payload.viewer_id,
@@ -169,7 +175,10 @@ def get_coverage(
 ) -> CoverageOut:
     if end <= start:
         raise HTTPException(status_code=400, detail="要求 end > start")
-    intervals = services.coverage_intervals(session, source_no, start, end)
+    # 整次覆盖统计在单个快照事务内完成：剪辑表与观看记录来自同一已提交状态，
+    # 长查询期间其他连接上的上报/换表照常提交，但不会影响本次结果
+    with db_read(session):
+        intervals = services.coverage_intervals(session, source_no, start, end)
     return CoverageOut(
         source_no=source_no, query_start=start, query_end=end, intervals=intervals
     )

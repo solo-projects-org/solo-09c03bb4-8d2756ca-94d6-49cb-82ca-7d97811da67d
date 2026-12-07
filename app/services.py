@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from .models import CutSegment, CutTable, ViewingRaw
 from .schemas import CutSegmentIn, MappedSegment
@@ -82,7 +82,18 @@ def map_to_sources(
 
 
 def get_cut_table(session: Session, version_id: str) -> CutTable | None:
-    return session.get(CutTable, version_id)
+    """读取某版号当前已提交的剪辑表。
+
+    版头与剪辑行用 ``selectinload`` 在**同一个读事务快照**内一次取齐，
+    避免分两条 SELECT 惰性加载时，恰好夹在换表提交两侧而拼出
+    「旧修订号 + 新剪辑段」的撕裂状态。
+    """
+    stmt = (
+        select(CutTable)
+        .where(CutTable.version_id == version_id)
+        .options(selectinload(CutTable.segments))
+    )
+    return session.execute(stmt).scalars().first()
 
 
 def replace_cut_table(
@@ -130,20 +141,38 @@ def coverage_intervals(
 
     同一观众跨版或重看只计一次：以 viewer_id 去重，
     观众在某一秒无论通过哪个版、看了几次，都只向该秒的集合加入一次。
+
+    一致性：全部剪辑表（含剪辑行）与全部观看记录在**同一个读事务快照**内
+    一次取齐后才在内存归位，绝不与换表/上报交叉读，因此不会出现
+    「补报前的观看记录套补报后的剪辑表」这类从未成立过的组合。
     """
     if query_end <= query_start:
         raise ValueError("要求 query_end > query_start")
 
-    # 秒 -> 该秒看过的独立观众集合
-    viewers_by_second: dict[int, set[str]] = defaultdict(set)
+    # 1) 同一快照取齐所有版头及其剪辑行（selectinload 只发两条固定 SELECT，
+    #    均在当前事务内，共享同一快照）
+    tables = (
+        session.execute(
+            select(CutTable).options(selectinload(CutTable.segments))
+        )
+        .scalars()
+        .all()
+    )
+    segments_by_version: dict[str, list[CutSegment]] = {
+        table.version_id: list(table.segments) for table in tables
+    }
 
+    # 2) 同一快照取齐全部原始观看记录
     rows = session.execute(select(ViewingRaw)).scalars().all()
+
+    # 3) 秒 -> 该秒看过的独立观众集合（纯内存计算，不再访问数据库）
+    viewers_by_second: dict[int, set[str]] = defaultdict(set)
     for row in rows:
-        table = session.get(CutTable, row.version_id)
-        if table is None:
+        segments = segments_by_version.get(row.version_id)
+        if not segments:
             # 该版号从未登记剪辑表：上报照常保留，但无法归位，不计入覆盖
             continue
-        for piece in map_to_sources(table.segments, row.watch_start, row.watch_end):
+        for piece in map_to_sources(segments, row.watch_start, row.watch_end):
             if piece.source_no != source_no:
                 continue
             lo = max(piece.source_start, query_start)
